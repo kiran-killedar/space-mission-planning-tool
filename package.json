@@ -33,7 +33,7 @@
     "check": "npm run lint && npm run typecheck && npm test && npm run build"
   },
   "dependencies": {
-    "lucide-react": "^0.511.0",
+    "lucide-react": "^1.83.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "three": "^0.176.0",
