@@ -9,8 +9,8 @@
 ## 2. Local Clone, Install & Run
 
 ```bash
-git clone https://github.com/<your-org-or-user>/<your-repo>.git
-cd <your-repo>
+git clone https://github.com/kiran-killedar/space-mission-planning-tool.git
+cd space-mission-planning-tool
 
 # Install locked dependencies
 npm ci
@@ -48,7 +48,7 @@ If your local working copy is not yet attached to a remote GitHub repository:
 git init -b main
 git add .
 git commit -m "chore: production-ready AETHER release"
-git remote add origin https://github.com/<your-org-or-user>/<your-repo>.git
+git remote add origin https://github.com/kiran-killedar/space-mission-planning-tool.git
 git push -u origin main
 ```
 

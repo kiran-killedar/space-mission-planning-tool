@@ -3,6 +3,10 @@
   "private": true,
   "version": "1.0.0",
   "description": "Browser-based scientific space visualization platform inspired by NASA JPL Eyes on the Solar System",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kiran-killedar/space-mission-planning-tool.git"
+  },
   "license": "MIT",
   "keywords": [
     "astronomy",
