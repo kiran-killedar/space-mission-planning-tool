@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Sparkles, X } from 'lucide-react';
-import { createFuturePlanetDescriptor } from '../astronomy/catalog';
+import { createFuturePlanetDescriptor } from '../astronomy/planetsCatalog';
 import { useSimulationStore } from '../state/simulationStore';
 import type { BodyRenderKind } from '../types/astronomy';
 

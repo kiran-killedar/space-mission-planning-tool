@@ -13,6 +13,11 @@ import {
   parentEquatorToEclipJ2000Vec,
   threeYUpToEclipJ2000,
 } from '../../astronomy/frames';
+import {
+  classifyBodyToLayer,
+  DEFAULT_LAYER_STATE,
+  type LayerStateMap,
+} from '../layers/LayerManager';
 import type {
   CelestialBodyDescriptor,
   ObjectClassification,
@@ -34,6 +39,8 @@ export class InstancedMinorBodyField {
   private bodies: CelestialBodyDescriptor[] = [];
   private indexById = new Map<string, number>();
   private classes: ObjectClassification[] = [];
+  private bodyLayers: (keyof LayerStateMap)[] = [];
+  private presentLayers = new Set<keyof LayerStateMap>();
   private parentIds: string[] = [];
   private isSatelliteOrbit = new Uint8Array(0);
   private isMinorBeltFlag = new Uint8Array(0);
@@ -64,6 +71,8 @@ export class InstancedMinorBodyField {
   private lastFilterKey = '';
   private lastAnchorHash = Number.NaN;
   private lastMinorBeltVisible = true;
+  private lastLayerSig = '';
+  private activeRenderedCount = 0;
 
   private readonly dummyMatrix = new THREE.Matrix4();
   private readonly dummyPos = new THREE.Vector3();
@@ -86,12 +95,17 @@ export class InstancedMinorBodyField {
     return this.bodies.length;
   }
 
+  public get visibleCount(): number {
+    return this.group.visible ? this.activeRenderedCount : 0;
+  }
+
   public setBodies(
     instancedBodies: readonly CelestialBodyDescriptor[],
     parentBodiesById?: ReadonlyMap<string, CelestialBodyDescriptor>,
   ): void {
     this.bodies = instancedBodies.filter((b) => b.orbit !== null);
     this.indexById.clear();
+    this.presentLayers.clear();
     const n = this.bodies.length;
 
     if (this.mesh) {
@@ -101,10 +115,13 @@ export class InstancedMinorBodyField {
     }
 
     this.lastDaysTdb = Number.NaN;
+    this.lastLayerSig = '';
+    this.activeRenderedCount = 0;
     this.hasNonBeltBodies = false;
     if (n === 0) return;
 
     this.classes = new Array<ObjectClassification>(n);
+    this.bodyLayers = new Array<keyof LayerStateMap>(n);
     this.parentIds = new Array<string>(n);
     this.isSatelliteOrbit = new Uint8Array(n);
     this.isMinorBeltFlag = new Uint8Array(n);
@@ -135,6 +152,9 @@ export class InstancedMinorBodyField {
       const pId = b.parentId ?? 'sun';
       this.indexById.set(b.id, i);
       this.classes[i] = inferClassification(b);
+      const layerId = classifyBodyToLayer(b);
+      this.bodyLayers[i] = layerId;
+      this.presentLayers.add(layerId);
       this.parentIds[i] = pId;
 
       const isSat = pId !== 'sun' && b.parentId !== null;
@@ -342,13 +362,32 @@ export class InstancedMinorBodyField {
     daysSinceJ2000Tdb: number,
     scaleMode: ScaleMode,
     parentPositions: THREE.Vector3 | ReadonlyMap<string, THREE.Vector3>,
-    visibleMinorBelts: boolean,
+    layersOrBeltsVisible: boolean | Readonly<LayerStateMap>,
     activeClassFilter: ObjectClassification | 'ALL' = 'ALL',
   ): void {
-    const hasVisibleGroup = (visibleMinorBelts || this.hasNonBeltBodies) && this.mesh !== null;
-    this.group.visible = hasVisibleGroup;
-    if (!this.group.visible || !this.mesh) return;
+    const layerState: Readonly<LayerStateMap> =
+      typeof layersOrBeltsVisible === 'boolean'
+        ? { ...DEFAULT_LAYER_STATE, minorBelts: layersOrBeltsVisible }
+        : layersOrBeltsVisible;
 
+    const visibleMinorBelts = layerState.minorBelts;
+    let anyPresentLayerEnabled = false;
+    for (const lid of this.presentLayers) {
+      if (layerState[lid]) {
+        anyPresentLayerEnabled = true;
+        break;
+      }
+    }
+
+    const hasVisibleGroup =
+      anyPresentLayerEnabled && (visibleMinorBelts || this.hasNonBeltBodies) && this.mesh !== null;
+    this.group.visible = hasVisibleGroup;
+    if (!this.group.visible || !this.mesh) {
+      this.activeRenderedCount = 0;
+      return;
+    }
+
+    const layerSig = `${Number(layerState.planets)}${Number(layerState.naturalSatellites)}${Number(layerState.dwarfPlanets)}${Number(layerState.comets)}${Number(layerState.asteroids)}${Number(layerState.spacecraft)}${Number(visibleMinorBelts)}`;
     const filterKey = String(activeClassFilter);
     const anchorHash =
       parentPositions instanceof THREE.Vector3
@@ -362,7 +401,8 @@ export class InstancedMinorBodyField {
       scaleMode === this.lastScaleMode &&
       filterKey === this.lastFilterKey &&
       anchorHash === this.lastAnchorHash &&
-      visibleMinorBelts === this.lastMinorBeltVisible
+      visibleMinorBelts === this.lastMinorBeltVisible &&
+      layerSig === this.lastLayerSig
     ) {
       return;
     }
@@ -372,6 +412,7 @@ export class InstancedMinorBodyField {
     this.lastFilterKey = filterKey;
     this.lastAnchorHash = anchorHash;
     this.lastMinorBeltVisible = visibleMinorBelts;
+    this.lastLayerSig = layerSig;
 
     const canonicalMode = normalizeScaleMode(scaleMode);
     const n = this.bodies.length;
@@ -385,9 +426,10 @@ export class InstancedMinorBodyField {
     const filterAll = activeClassFilter === 'ALL';
     const isCometGroup = activeClassFilter === 'Comet';
     const isTelescopeGroup = activeClassFilter === 'Space Telescope';
+    let visibleTotal = 0;
 
     for (let i = 0; i < n; i++) {
-      if (!visibleMinorBelts && this.isMinorBeltFlag[i] === 1) {
+      if (!layerState[this.bodyLayers[i]] || (!visibleMinorBelts && this.isMinorBeltFlag[i] === 1)) {
         this.dummyPos.set(0, 0, 0);
         this.dummyMatrix.compose(this.dummyPos, this.dummyQuat, this.zeroScale);
         this.mesh.setMatrixAt(i, this.dummyMatrix);
@@ -418,8 +460,10 @@ export class InstancedMinorBodyField {
       this.dummyScale.setScalar(baseScale * this.scaleWeights[i]);
       this.dummyMatrix.compose(this.dummyPos, this.dummyQuat, this.dummyScale);
       this.mesh.setMatrixAt(i, this.dummyMatrix);
+      visibleTotal += 1;
     }
 
+    this.activeRenderedCount = visibleTotal;
     this.mesh.instanceMatrix.needsUpdate = true;
   }
 

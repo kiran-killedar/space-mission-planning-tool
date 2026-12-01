@@ -507,13 +507,18 @@ export function detectOrbitalCalculationErrors(
   bodies: readonly CelestialBodyDescriptor[],
   engine: ScientificEphemerisEngine,
   daysSinceJ2000Tdb = 0,
+  options?: { deferredParentIds?: ReadonlySet<string> },
 ): OrbitalErrorDiagnostic[] {
   const diagnostics: OrbitalErrorDiagnostic[] = [];
   const byId = new Map(bodies.map((b) => [b.id, b]));
+  const deferredParents = options?.deferredParentIds;
 
   // 1. Check Parent Hierarchy Integrity
   for (const body of bodies) {
     if (body.parentId !== null && !byId.has(body.parentId)) {
+      if (deferredParents?.has(body.parentId)) {
+        continue;
+      }
       diagnostics.push({
         id: `orb-parent-${body.id}`,
         bodyId: body.id,
@@ -979,9 +984,15 @@ export function runScientificValidationSuite(
   bodies: readonly CelestialBodyDescriptor[],
   engine: ScientificEphemerisEngine,
   daysSinceJ2000Tdb = 0,
+  options?: { deferredParentIds?: ReadonlySet<string> },
 ): ScientificValidationReport {
   const referenceComparisons = validateReferenceDatasets(bodies, engine);
-  const orbitalDiagnostics = detectOrbitalCalculationErrors(bodies, engine, daysSinceJ2000Tdb);
+  const orbitalDiagnostics = detectOrbitalCalculationErrors(
+    bodies,
+    engine,
+    daysSinceJ2000Tdb,
+    options,
+  );
   const coordinateChecks = validateCoordinateTransformations(bodies, engine);
   const timeChecks = validateTimeSystemAccuracy();
 

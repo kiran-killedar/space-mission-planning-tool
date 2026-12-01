@@ -5,6 +5,7 @@ import { CameraControlModal } from '../CameraControlModal';
 import { CustomPlanetModal } from '../CustomPlanetModal';
 import { DataUpdatesModal } from '../DataUpdatesModal';
 import { InspectorPanel } from '../InspectorPanel';
+import { LayersPanel } from '../LayersPanel';
 import { MissionControlModal } from '../MissionControlModal';
 import { MoonExplorerModal } from '../MoonExplorerModal';
 import { ObjectDiscoveryModal } from '../ObjectDiscoveryModal';
@@ -33,7 +34,9 @@ describe('NASA Eyes HUD & Simulation Time Engine Integration', () => {
       discoverySearchField: 'all',
       isDataUpdatesOpen: false,
       isCameraSuiteOpen: false,
+      isLayersOpen: false,
       isScientificValidationOpen: false,
+      scientificValidationReport: null,
       cameraMode: 'orbit',
       focusTrackingEnabled: true,
       isCalendarOpen: false,
@@ -41,12 +44,13 @@ describe('NASA Eyes HUD & Simulation Time Engine Integration', () => {
     });
   });
 
-  it('displays selected body telemetry, filters small bodies, and searches by designation', () => {
+  it('displays selected body telemetry, filters small bodies, and searches by designation', async () => {
     render(
       <>
         <TopTelemetryBar />
         <SystemOutliner />
         <InspectorPanel />
+        <LayersPanel />
       </>,
     );
 
@@ -61,8 +65,17 @@ describe('NASA Eyes HUD & Simulation Time Engine Integration', () => {
     fireEvent.click(screen.getByRole('button', { name: 'J2000' }));
     expect(useSimulationStore.getState().referenceFrame).toBe('J2000');
 
+    // Open Layers panel and activate Full Scientific View to lazy-load Asteroids, Dwarfs & Moons
+    fireEvent.click(screen.getByRole('button', { name: 'Open Layers Panel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Full Scientific View' }));
+    const trojanBtn = await screen.findByRole(
+      'button',
+      { name: /Trojans \(/i },
+      { timeout: 5_000 },
+    );
+
     // Filter outliner by Trojan Asteroids and select (588) Achilles
-    fireEvent.click(screen.getByRole('button', { name: /Trojans \(/i }));
+    fireEvent.click(trojanBtn);
     fireEvent.click(screen.getByRole('button', { name: /Select \(588\) Achilles/i }));
     expect(useSimulationStore.getState().selectedBodyId).toBe('achilles');
     expect(screen.getByText('Trojan Node')).toBeInTheDocument();
@@ -77,7 +90,9 @@ describe('NASA Eyes HUD & Simulation Time Engine Integration', () => {
 
     // Reset filter to All and verify Moon metadata
     fireEvent.click(screen.getByRole('button', { name: /^All \(/i }));
-    fireEvent.click(screen.getByRole('button', { name: 'Select Moon' }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Select Moon' }, { timeout: 5_000 }),
+    );
     expect(useSimulationStore.getState().selectedBodyId).toBe('moon');
     expect(screen.getByRole('heading', { name: 'Moon' })).toBeInTheDocument();
     expect(screen.getByText(/ELP2000-SERIES/i)).toBeInTheDocument();
@@ -179,7 +194,10 @@ describe('NASA Eyes HUD & Simulation Time Engine Integration', () => {
     expect(state.isCustomPlanetOpen).toBe(false);
   });
 
-  it('explores planetary moons and registers a future moon via MoonExplorerModal', () => {
+  it('explores planetary moons and registers a future moon via MoonExplorerModal', async () => {
+    await act(async () => {
+      await useSimulationStore.getState().setLayerEnabled('dwarfPlanets', true);
+    });
     render(
       <>
         <TopTelemetryBar />
@@ -193,7 +211,12 @@ describe('NASA Eyes HUD & Simulation Time Engine Integration', () => {
       screen.getByRole('dialog', { name: /Planetary Satellite System Explorer/i }),
     ).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('tab', { name: /Pluto \(5\)/i }));
+    const plutoTab = await screen.findByRole(
+      'tab',
+      { name: /Pluto \(5\)/i },
+      { timeout: 5_000 },
+    );
+    fireEvent.click(plutoTab);
     expect(screen.getByText('Charon')).toBeInTheDocument();
     expect(screen.getByText('Hydra')).toBeInTheDocument();
 
@@ -300,7 +323,10 @@ describe('NASA Eyes HUD & Simulation Time Engine Integration', () => {
     expect(useSimulationStore.getState().isDiscoveryOpen).toBe(false);
   });
 
-  it('ingests authoritative MPC dataset via DataUpdatesModal, tracks provenance, and supports rollback', () => {
+  it('ingests authoritative MPC dataset via DataUpdatesModal, tracks provenance, and supports rollback', async () => {
+    await act(async () => {
+      await useSimulationStore.getState().setLayerEnabled('asteroids', true);
+    });
     render(
       <>
         <TopTelemetryBar />

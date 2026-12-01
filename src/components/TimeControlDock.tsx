@@ -5,6 +5,7 @@ import {
   Compass,
   FastForward,
   Hexagon,
+  Layers,
   Orbit,
   Pause,
   Play,
@@ -52,6 +53,7 @@ export function TimeControlDock({ onZoomIn, onZoomOut }: TimeControlDockProps) {
   const timelineSpanDays = useSimulationStore((s) => s.timelineSpanDays);
   const timelineAnchorMs = useSimulationStore((s) => s.timelineAnchorMs);
   const isCalendarOpen = useSimulationStore((s) => s.isCalendarOpen);
+  const isLayersOpen = useSimulationStore((s) => s.isLayersOpen);
   const layers = useSimulationStore((s) => s.layers);
 
   const setTimeMode = useSimulationStore((s) => s.setTimeMode);
@@ -64,6 +66,7 @@ export function TimeControlDock({ onZoomIn, onZoomOut }: TimeControlDockProps) {
   const jumpToNow = useSimulationStore((s) => s.jumpToNow);
   const setTimelineSpanDays = useSimulationStore((s) => s.setTimelineSpanDays);
   const setCalendarOpen = useSimulationStore((s) => s.setCalendarOpen);
+  const setLayersOpen = useSimulationStore((s) => s.setLayersOpen);
   const toggleLayer = useSimulationStore((s) => s.toggleLayer);
 
   const halfSpanMs = (timelineSpanDays * MS_PER_DAY) / 2;
@@ -270,6 +273,15 @@ export function TimeControlDock({ onZoomIn, onZoomOut }: TimeControlDockProps) {
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
           <div className="layer-strip" role="group" aria-label="Visualization layers">
+            <button
+              type="button"
+              className={`hud-icon-btn${isLayersOpen ? ' active' : ''}`}
+              onClick={() => setLayersOpen(!isLayersOpen)}
+              title="Open Full Layers Manager Panel (L)"
+              aria-label="Toggle Layers Drawer"
+            >
+              <Layers size={13} />
+            </button>
             <button
               type="button"
               className={`hud-icon-btn${layers.orbits ? ' active' : ''}`}

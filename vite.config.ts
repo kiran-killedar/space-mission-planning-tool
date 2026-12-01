@@ -24,7 +24,14 @@ export default defineConfig({
           if (id.includes('node_modules/lucide-react')) {
             return 'icons';
           }
-          if (id.includes('/src/astronomy/') || id.includes('\\src\\astronomy\\')) {
+          if (
+            (id.includes('/src/astronomy/') || id.includes('\\src\\astronomy\\')) &&
+            !id.includes('moonsCatalog') &&
+            !id.includes('dwarfPlanetsCatalog') &&
+            !id.includes('asteroidsCatalog') &&
+            !id.includes('smallBodyLoader') &&
+            !id.includes('fullSolarSystemGenerator')
+          ) {
             return 'astronomy-core';
           }
           if (id.includes('/src/engine/') || id.includes('\\src\\engine\\')) {

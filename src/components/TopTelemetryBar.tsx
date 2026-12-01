@@ -5,6 +5,7 @@ import {
   Crosshair,
   Database,
   Info,
+  Layers,
   ListTree,
   Moon,
   Orbit,
@@ -44,6 +45,8 @@ export function TopTelemetryBar() {
   const isDiscoveryOpen = useSimulationStore((s) => s.isDiscoveryOpen);
   const isDataUpdatesOpen = useSimulationStore((s) => s.isDataUpdatesOpen);
   const isCameraSuiteOpen = useSimulationStore((s) => s.isCameraSuiteOpen);
+  const isLayersOpen = useSimulationStore((s) => s.isLayersOpen);
+  const layers = useSimulationStore((s) => s.layers);
   const isScientificValidationOpen = useSimulationStore((s) => s.isScientificValidationOpen);
   const cameraMode = useSimulationStore((s) => s.cameraMode);
   const isLiveLocked = useSimulationStore((s) => s.isLiveLocked);
@@ -60,6 +63,7 @@ export function TopTelemetryBar() {
   const setDiscoveryOpen = useSimulationStore((s) => s.setDiscoveryOpen);
   const setDataUpdatesOpen = useSimulationStore((s) => s.setDataUpdatesOpen);
   const setCameraSuiteOpen = useSimulationStore((s) => s.setCameraSuiteOpen);
+  const setLayersOpen = useSimulationStore((s) => s.setLayersOpen);
   const setScientificValidationOpen = useSimulationStore((s) => s.setScientificValidationOpen);
 
   const [searchFocused, setSearchFocused] = useState(false);
@@ -449,6 +453,35 @@ export function TopTelemetryBar() {
           >
             <Database size={13} />
             <span>Data Feeds</span>
+          </button>
+
+          <button
+            type="button"
+            className={`hud-icon-btn${isLayersOpen ? ' active' : ''}`}
+            onClick={() => setLayersOpen(!isLayersOpen)}
+            title="Open Render & Simulation Layers Panel"
+            aria-label="Open Layers Panel"
+          >
+            <Layers size={13} />
+            <span>
+              Layers (
+              {
+                [
+                  layers.planets,
+                  layers.naturalSatellites,
+                  layers.dwarfPlanets,
+                  layers.comets,
+                  layers.asteroids,
+                  layers.spacecraft,
+                  layers.trails,
+                  layers.orbits,
+                  layers.labels,
+                  layers.icons,
+                  layers.userInterface,
+                ].filter(Boolean).length
+              }
+              /11)
+            </span>
           </button>
 
           <button

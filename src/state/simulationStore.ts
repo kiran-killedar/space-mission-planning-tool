@@ -1,9 +1,13 @@
 import { create } from 'zustand';
 import { APP_ENV } from '../config/env';
 import { safeStorageGet, safeStorageSet } from '../utils/storage';
-import { BodyCatalogRegistry, CORE_SOLAR_SYSTEM_BODIES } from '../astronomy/catalog';
-import { generateMinorBodyPopulation } from '../astronomy/CelestialDatabase';
-import { streamSmallBodyCatalog } from '../astronomy/smallBodyLoader';
+import { BodyCatalogRegistry } from '../astronomy/BodyCatalogRegistry';
+import {
+  buildStartupBodiesForEnabledLayers,
+  getLoadedLazyDatasets,
+  loadLazyDataset,
+  type LazyDatasetKey,
+} from '../astronomy/lazyCatalogs';
 import { INITIAL_CAMERA_BOOKMARKS, getCameraPreset } from '../astronomy/cameraPresets';
 import { J2000_UTC_MS, MS_PER_DAY, normalizeScaleMode } from '../astronomy/constants';
 import {
@@ -11,10 +15,7 @@ import {
   defaultEphemerisEngine,
 } from '../astronomy/ephemerisEngine';
 import { parseHorizonsVectorsOutput } from '../astronomy/jplHorizons';
-import {
-  streamFullSolarSystemExpansion,
-  type FullSystemExpansionConfig,
-} from '../astronomy/fullSolarSystemGenerator';
+import type { FullSystemExpansionConfig } from '../astronomy/fullSolarSystemGenerator';
 import {
   DatasetUpdateManager,
   parseRawDatasetPayload,
@@ -44,6 +45,16 @@ import {
   type AstronomicalTimeSnapshot,
   type TimeMode,
 } from '../astronomy/timeEngine';
+import {
+  DEFAULT_LAYER_STATE,
+  LAYER_DEFINITIONS,
+  LayerManager,
+  getLazyDatasetsRequiredForLayers,
+  inferMatchingPreset,
+  type LayerPerformanceSnapshot,
+  type LayerPresetId,
+  type LayerStateMap,
+} from '../engine/layers/LayerManager';
 import type {
   CameraBookmark,
   CameraMode,
@@ -59,14 +70,46 @@ import type {
   SurfaceObserverConfig,
 } from '../types/astronomy';
 
-export interface SimulationLayers {
-  orbits: boolean;
-  labels: boolean;
-  atmospheres: boolean;
-  eclipticGrid: boolean;
-  lunarHexGrid: boolean;
-  missionSites: boolean;
-  minorBelts: boolean;
+export type SimulationLayers = LayerStateMap;
+
+const LAZY_DATASET_COUNTS: Record<LazyDatasetKey, number> = {
+  naturalSatellites: 24,
+  dwarfPlanets: 9,
+  asteroids: 8,
+};
+
+interface PersistedLayerConfig {
+  layers?: Partial<Record<keyof LayerStateMap, unknown>>;
+  preset?: LayerPresetId;
+}
+
+function loadInitialLayerState(): LayerStateMap {
+  const saved = safeStorageGet<PersistedLayerConfig | null>('layerConfig', null);
+  const next: LayerStateMap = { ...DEFAULT_LAYER_STATE };
+  if (saved?.layers && typeof saved.layers === 'object') {
+    for (const def of LAYER_DEFINITIONS) {
+      const candidate = saved.layers[def.id];
+      if (typeof candidate === 'boolean') {
+        next[def.id] = candidate;
+      }
+    }
+  }
+  return next;
+}
+
+function persistLayerConfig(layers: LayerStateMap, preset: LayerPresetId): void {
+  safeStorageSet('layerConfig', { layers, preset });
+}
+
+function computeDeferredCatalogCount(): number {
+  const loaded = new Set(getLoadedLazyDatasets());
+  let deferred = 0;
+  for (const key of Object.keys(LAZY_DATASET_COUNTS) as LazyDatasetKey[]) {
+    if (!loaded.has(key)) {
+      deferred += LAZY_DATASET_COUNTS[key];
+    }
+  }
+  return deferred;
 }
 
 export interface CameraCommand {
@@ -129,7 +172,13 @@ export interface SimulationState {
   };
 
   scaleMode: ScaleMode;
-  layers: SimulationLayers;
+  layerManager: LayerManager;
+  layers: LayerStateMap;
+  activeLayerPreset: LayerPresetId;
+  isLayersOpen: boolean;
+  lazyDatasetLoading: Record<LazyDatasetKey, boolean>;
+  lazyDatasetsLoaded: LazyDatasetKey[];
+  layerPerformance: LayerPerformanceSnapshot;
 
   projectedLabels: ProjectedLabel[];
   telemetry: {
@@ -207,9 +256,14 @@ export interface SimulationState {
 
   // Layer & Catalog Actions
   setScaleMode: (mode: ScaleMode) => void;
-  toggleLayer: (layer: keyof SimulationLayers) => void;
+  toggleLayer: (layer: keyof LayerStateMap) => void;
+  setLayerEnabled: (layer: keyof LayerStateMap, enabled: boolean) => Promise<void>;
+  applyLayerPreset: (presetId: Exclude<LayerPresetId, 'custom'>) => Promise<void>;
+  setLayersOpen: (open: boolean) => void;
+  ensureLazyDatasetForLayer: (key: LazyDatasetKey) => Promise<void>;
+  refreshLayerPerformance: () => void;
   setActiveClassFilter: (cls: ObjectClassification | 'ALL') => void;
-  loadMinorBodyPopulation: (count: number) => void;
+  loadMinorBodyPopulation: (count: number) => Promise<void>;
   streamSmallBodies: (count: number) => Promise<void>;
   streamFullSolarSystem: (config?: Partial<FullSystemExpansionConfig>) => Promise<void>;
   registerCustomBody: (descriptor: CelestialBodyDescriptor) => void;
@@ -247,8 +301,10 @@ export interface SimulationState {
   runScientificValidation: () => ScientificValidationReport;
 }
 
-export function createInitialRegistry(): BodyCatalogRegistry {
-  return new BodyCatalogRegistry(CORE_SOLAR_SYSTEM_BODIES);
+export function createInitialRegistry(
+  initialLayers: Readonly<LayerStateMap> = DEFAULT_LAYER_STATE,
+): BodyCatalogRegistry {
+  return new BodyCatalogRegistry(buildStartupBodiesForEnabledLayers(initialLayers));
 }
 
 function syncClockFields(clock: SimulationClock) {
@@ -264,13 +320,26 @@ function syncClockFields(clock: SimulationClock) {
 }
 
 export const useSimulationStore = create<SimulationState>((set, get) => {
-  const registry = createInitialRegistry();
+  const initialLayers = loadInitialLayerState();
+  const layerManager = new LayerManager(initialLayers);
+  const registry = createInitialRegistry(initialLayers);
+  layerManager.syncCatalogObjects(registry.getAll());
   const dataUpdateManager = new DatasetUpdateManager();
   const clock = new SimulationClock({
     initialMode: 'current',
     initialTimeScale: 1,
     initialPlaying: true,
   });
+
+  // Hydrate persisted lazy datasets asynchronously if enabled from a previous session
+  const requiredPersistedLazy = getLazyDatasetsRequiredForLayers(initialLayers);
+  if (requiredPersistedLazy.length > 0 && typeof window !== 'undefined') {
+    queueMicrotask(() => {
+      for (const key of requiredPersistedLazy) {
+        void get().ensureLazyDatasetForLayer(key);
+      }
+    });
+  }
 
   return {
     registry,
@@ -328,15 +397,19 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
     },
 
     scaleMode: APP_ENV.defaultScaleMode,
-    layers: {
-      orbits: true,
-      labels: true,
-      atmospheres: true,
-      eclipticGrid: true,
-      lunarHexGrid: true,
-      missionSites: true,
-      minorBelts: true,
+    layerManager,
+    layers: { ...layerManager.getState() },
+    activeLayerPreset: inferMatchingPreset(initialLayers),
+    isLayersOpen: false,
+    lazyDatasetLoading: {
+      naturalSatellites: false,
+      dwarfPlanets: false,
+      asteroids: false,
     },
+    lazyDatasetsLoaded: getLoadedLazyDatasets(),
+    layerPerformance: layerManager.getPerformanceSnapshot(
+      registry.size + computeDeferredCatalogCount(),
+    ),
 
     projectedLabels: [],
     telemetry: {
@@ -677,10 +750,19 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
       if (c.getTimeScale() <= 1.05) {
         c.setTimeScale(3_600);
       }
+      if (milestone.focusBodyId === 'moon' && !reg.getById('moon')) {
+        void get().setLayerEnabled('naturalSatellites', true).then(() => {
+          if (get().registry.getById('moon')) {
+            get().selectBody('moon', true);
+          }
+        });
+      }
       const focusTarget =
         milestone.focusBodyId && reg.getById(milestone.focusBodyId)
           ? milestone.focusBodyId
-          : undefined;
+          : milestone.focusBodyId === 'moon'
+            ? 'moon'
+            : undefined;
 
       set((state) => ({
         ...syncClockFields(c),
@@ -688,13 +770,14 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
         isCalendarOpen: false,
         selectedBodyId: focusTarget ?? state.selectedBodyId,
         activePresetId: focusTarget ? null : state.activePresetId,
-        cameraCommand: focusTarget
-          ? {
-              nonce: state.cameraCommand.nonce + 1,
-              kind: 'focus-body',
-              bodyId: focusTarget,
-            }
-          : state.cameraCommand,
+        cameraCommand:
+          focusTarget && reg.getById(focusTarget)
+            ? {
+                nonce: state.cameraCommand.nonce + 1,
+                kind: 'focus-body',
+                bodyId: focusTarget,
+              }
+            : state.cameraCommand,
       }));
     },
 
@@ -727,31 +810,128 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
 
     setScaleMode: (mode) => set({ scaleMode: normalizeScaleMode(mode) }),
 
-    toggleLayer: (layer) =>
-      set((state) => ({
-        layers: {
-          ...state.layers,
-          [layer]: !state.layers[layer],
-        },
-      })),
+    ensureLazyDatasetForLayer: async (key) => {
+      const state = get();
+      if (state.lazyDatasetLoading[key]) return;
+      set((prev) => ({
+        lazyDatasetLoading: { ...prev.lazyDatasetLoading, [key]: true },
+      }));
+      try {
+        const res = await loadLazyDataset(key);
+        const { registry: reg, layerManager: lm } = get();
+        reg.bulkRegister(res.bodies);
+        const allBodies = reg.getAll();
+        lm.syncCatalogObjects(allBodies);
+        const loaded = getLoadedLazyDatasets();
+        lm.recordFrameTelemetry({ lazyDatasetsLoaded: loaded });
+        const hero = reg.getHeroBodies();
+        set({
+          bodies: hero,
+          heroBodies: hero,
+          instancedBodies: reg.getInstancedBodies(),
+          totalCatalogCount: reg.size,
+          lazyDatasetLoading: { ...get().lazyDatasetLoading, [key]: false },
+          lazyDatasetsLoaded: loaded,
+          layerPerformance: lm.getPerformanceSnapshot(reg.size + computeDeferredCatalogCount()),
+        });
+      } catch {
+        set((prev) => ({
+          lazyDatasetLoading: { ...prev.lazyDatasetLoading, [key]: false },
+        }));
+      }
+    },
+
+    refreshLayerPerformance: () => {
+      const { layerManager: lm, registry: reg } = get();
+      const loaded = getLoadedLazyDatasets();
+      lm.recordFrameTelemetry({ lazyDatasetsLoaded: loaded });
+      set({
+        lazyDatasetsLoaded: loaded,
+        layerPerformance: lm.getPerformanceSnapshot(reg.size + computeDeferredCatalogCount()),
+      });
+    },
+
+    toggleLayer: (layer) => {
+      const { layerManager: lm, registry: reg } = get();
+      const enabled = lm.toggleLayer(layer);
+      const nextLayers = { ...lm.getState() };
+      const preset = lm.getActivePreset();
+      persistLayerConfig(nextLayers, preset);
+
+      set({
+        layers: nextLayers,
+        activeLayerPreset: preset,
+        layerPerformance: lm.getPerformanceSnapshot(reg.size + computeDeferredCatalogCount()),
+      });
+
+      if (enabled) {
+        const def = LAYER_DEFINITIONS.find((d) => d.id === layer);
+        if (def?.lazyDatasetKey) {
+          void get().ensureLazyDatasetForLayer(def.lazyDatasetKey);
+        }
+      }
+    },
+
+    setLayerEnabled: async (layer, enabled) => {
+      const { layerManager: lm, registry: reg } = get();
+      lm.setLayer(layer, enabled);
+      const nextLayers = { ...lm.getState() };
+      const preset = lm.getActivePreset();
+      persistLayerConfig(nextLayers, preset);
+
+      set({
+        layers: nextLayers,
+        activeLayerPreset: preset,
+        layerPerformance: lm.getPerformanceSnapshot(reg.size + computeDeferredCatalogCount()),
+      });
+
+      if (enabled) {
+        const def = LAYER_DEFINITIONS.find((d) => d.id === layer);
+        if (def?.lazyDatasetKey) {
+          await get().ensureLazyDatasetForLayer(def.lazyDatasetKey);
+        }
+      }
+    },
+
+    applyLayerPreset: async (presetId) => {
+      const { layerManager: lm, registry: reg } = get();
+      const nextLayers = lm.applyPreset(presetId);
+      persistLayerConfig(nextLayers, presetId);
+      set({
+        layers: nextLayers,
+        activeLayerPreset: presetId,
+        layerPerformance: lm.getPerformanceSnapshot(reg.size + computeDeferredCatalogCount()),
+      });
+
+      const requiredLazy = getLazyDatasetsRequiredForLayers(nextLayers);
+      if (requiredLazy.length > 0) {
+        await Promise.all(requiredLazy.map((key) => get().ensureLazyDatasetForLayer(key)));
+      }
+    },
+
+    setLayersOpen: (isLayersOpen) => set({ isLayersOpen }),
 
     setActiveClassFilter: (activeClassFilter) => set({ activeClassFilter }),
 
-    loadMinorBodyPopulation: (count) => {
-      const { registry: reg } = get();
+    loadMinorBodyPopulation: async (count) => {
+      const { generateMinorBodyPopulation } = await import('../astronomy/CelestialDatabase');
+      const { registry: reg, layerManager: lm } = get();
       const startSeq = reg.getInstancedBodies().length + 1;
       const batch = generateMinorBodyPopulation(count, 424242, startSeq);
       reg.bulkRegister(batch);
+      lm.syncCatalogObjects(reg.getAll());
       set({
         heroBodies: reg.getHeroBodies(),
         instancedBodies: reg.getInstancedBodies(),
         bodies: reg.getHeroBodies(),
         totalCatalogCount: reg.size,
+        layerPerformance: lm.getPerformanceSnapshot(reg.size + computeDeferredCatalogCount()),
       });
     },
 
     streamSmallBodies: async (count) => {
-      const { registry: reg } = get();
+      const { streamSmallBodyCatalog } = await import('../astronomy/smallBodyLoader');
+      const { registry: reg, layerManager: lm } = get();
       const startSeq = reg.getInstancedBodies().length + 1;
       set({
         catalogLoadProgress: { loading: true, loaded: 0, total: count, percent: 0 },
@@ -759,6 +939,7 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
       await streamSmallBodyCatalog(count, reg.database, startSeq, {
         chunkSize: 2_500,
         onProgress: (p) => {
+          lm.syncCatalogObjects(reg.getAll());
           set({
             instancedBodies: reg.getInstancedBodies(),
             totalCatalogCount: reg.size,
@@ -768,13 +949,17 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
               total: p.total,
               percent: p.percent,
             },
+            layerPerformance: lm.getPerformanceSnapshot(reg.size + computeDeferredCatalogCount()),
           });
         },
       });
     },
 
     streamFullSolarSystem: async (config) => {
-      const { registry: reg } = get();
+      const { streamFullSolarSystemExpansion } = await import(
+        '../astronomy/fullSolarSystemGenerator'
+      );
+      const { registry: reg, layerManager: lm } = get();
       set({
         catalogLoadProgress: { loading: true, loaded: 0, total: 100, percent: 0 },
       });
@@ -782,6 +967,7 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
         chunkSize: 3_500,
         onProgress: (p) => {
           const hero = reg.getHeroBodies();
+          lm.syncCatalogObjects(reg.getAll());
           set({
             bodies: hero,
             heroBodies: hero,
@@ -793,14 +979,16 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
               total: p.total,
               percent: p.percent,
             },
+            layerPerformance: lm.getPerformanceSnapshot(reg.size + computeDeferredCatalogCount()),
           });
         },
       });
     },
 
     registerCustomBody: (descriptor) => {
-      const { registry: reg } = get();
+      const { registry: reg, layerManager: lm } = get();
       reg.registerBody(descriptor);
+      lm.registerObject(descriptor);
       const hero = reg.getHeroBodies();
       set((state) => ({
         bodies: hero,
@@ -817,16 +1005,18 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
           kind: 'focus-body',
           bodyId: descriptor.id,
         },
+        layerPerformance: lm.getPerformanceSnapshot(reg.size + computeDeferredCatalogCount()),
       }));
     },
 
     registerFutureMoon: (input) => {
-      const { registry: reg } = get();
+      const { registry: reg, layerManager: lm } = get();
       const hostBody = reg.getById(input.parentId);
       if (!hostBody) return null;
 
       const moon = createFutureMoonDescriptor(input, hostBody);
       reg.registerBody(moon);
+      lm.registerObject(moon);
       const hero = reg.getHeroBodies();
       set((state) => ({
         bodies: hero,
@@ -841,14 +1031,16 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
           kind: 'focus-body',
           bodyId: moon.id,
         },
+        layerPerformance: lm.getPerformanceSnapshot(reg.size + computeDeferredCatalogCount()),
       }));
       return moon;
     },
 
     removeCustomBody: (id) => {
-      const { registry: reg, selectedBodyId } = get();
+      const { registry: reg, layerManager: lm, selectedBodyId } = get();
       const removed = reg.unregisterBody(id);
       if (!removed) return;
+      lm.unregisterObject(id);
       const hero = reg.getHeroBodies();
       set((state) => ({
         bodies: hero,
@@ -857,6 +1049,7 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
         totalCatalogCount: reg.size,
         customBodyIds: state.customBodyIds.filter((cid) => cid !== id),
         selectedBodyId: selectedBodyId === id ? 'sun' : selectedBodyId,
+        layerPerformance: lm.getPerformanceSnapshot(reg.size + computeDeferredCatalogCount()),
       }));
     },
 
@@ -866,11 +1059,15 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
     setOutlinerOpen: (isOutlinerOpen) => set({ isOutlinerOpen }),
     setInspectorOpen: (isInspectorOpen) => set({ isInspectorOpen }),
     setCustomPlanetOpen: (isCustomPlanetOpen) => set({ isCustomPlanetOpen }),
-    setMoonExplorerOpen: (isMoonExplorerOpen, hostId) =>
+    setMoonExplorerOpen: (isMoonExplorerOpen, hostId) => {
+      if (isMoonExplorerOpen && !get().layers.naturalSatellites) {
+        void get().setLayerEnabled('naturalSatellites', true);
+      }
       set((state) => ({
         isMoonExplorerOpen,
         moonExplorerHostId: hostId ?? state.moonExplorerHostId,
-      })),
+      }));
+    },
 
     setMissionControlOpen: (isMissionControlOpen) => set({ isMissionControlOpen }),
 
@@ -900,6 +1097,7 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
       });
       for (const sat of sats) {
         reg.registerBody(sat);
+        get().layerManager.registerObject(sat);
       }
       const hero = reg.getHeroBodies();
       set({
@@ -907,6 +1105,9 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
         heroBodies: hero,
         instancedBodies: reg.getInstancedBodies(),
         totalCatalogCount: reg.size,
+        layerPerformance: get().layerManager.getPerformanceSnapshot(
+          reg.size + computeDeferredCatalogCount(),
+        ),
       });
       return sats.length;
     },
@@ -951,9 +1152,10 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
     },
 
     ingestDatasetPackage: (pkg) => {
-      const { registry: reg, ephemerisEngine: eng, dataUpdateManager: mgr } = get();
+      const { registry: reg, ephemerisEngine: eng, dataUpdateManager: mgr, layerManager: lm } = get();
       const res = mgr.ingestPackage(pkg, reg, eng);
       if (res.accepted) {
+        lm.syncCatalogObjects(reg.getAll());
         const hero = reg.getHeroBodies();
         set({
           bodies: hero,
@@ -964,6 +1166,7 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
           catalogRevision: mgr.getCurrentRevision(),
           datasetVersions: mgr.getVersionHistory(),
           lastValidationReport: res.report,
+          layerPerformance: lm.getPerformanceSnapshot(reg.size + computeDeferredCatalogCount()),
         });
       } else {
         set({ lastValidationReport: res.report });
@@ -1005,9 +1208,10 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
     },
 
     rollbackDatasetVersion: (versionId) => {
-      const { registry: reg, ephemerisEngine: eng, dataUpdateManager: mgr } = get();
+      const { registry: reg, ephemerisEngine: eng, dataUpdateManager: mgr, layerManager: lm } = get();
       const ok = mgr.rollbackVersion(versionId, reg, eng);
       if (!ok) return false;
+      lm.syncCatalogObjects(reg.getAll());
       const hero = reg.getHeroBodies();
       set((state) => ({
         bodies: hero,
@@ -1017,17 +1221,20 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
         horizonsTablesCount: eng.horizonsProvider.getTables().length,
         catalogRevision: state.catalogRevision + 1,
         datasetVersions: mgr.getVersionHistory(),
+        layerPerformance: lm.getPerformanceSnapshot(reg.size + computeDeferredCatalogCount()),
       }));
       return true;
     },
 
     setScientificValidationOpen: (isScientificValidationOpen) => {
       if (isScientificValidationOpen && !get().scientificValidationReport) {
-        const { registry: reg, ephemerisEngine: eng, timeSnapshot } = get();
+        const { registry: reg, ephemerisEngine: eng, timeSnapshot, layers } = get();
+        const deferredParentIds = layers.naturalSatellites ? undefined : new Set(['moon']);
         const report = runScientificValidationSuite(
           reg.getHeroBodies(),
           eng,
           timeSnapshot.daysSinceJ2000Tdb,
+          { deferredParentIds },
         );
         set({ isScientificValidationOpen: true, scientificValidationReport: report });
         return;
@@ -1036,11 +1243,13 @@ export const useSimulationStore = create<SimulationState>((set, get) => {
     },
 
     runScientificValidation: () => {
-      const { registry: reg, ephemerisEngine: eng, timeSnapshot } = get();
+      const { registry: reg, ephemerisEngine: eng, timeSnapshot, layers } = get();
+      const deferredParentIds = layers.naturalSatellites ? undefined : new Set(['moon']);
       const report = runScientificValidationSuite(
         reg.getHeroBodies(),
         eng,
         timeSnapshot.daysSinceJ2000Tdb,
+        { deferredParentIds },
       );
       set({ scientificValidationReport: report });
       return report;

@@ -84,10 +84,12 @@ export class SpaceEngine {
   private currentScaleMode: ScaleMode;
   private lastBodyCountSignature = '';
   private lastInstancedCount = -1;
+  private lastLayerSignature = '';
   private lastCommandNonce = 0;
   private lastOrbitSampleDays = 0;
   private lastTrajectorySampleDays = 0;
   private lastCatalogRevision = 0;
+  private deferredOverlayScaleSync = false;
 
   private rafId: number | null = null;
   private lastFrameTimeMs = 0;
@@ -176,6 +178,7 @@ export class SpaceEngine {
     const initialParentMap = new Map(initialState.bodies.map((b) => [b.id, b]));
     this.minorBodyField.setBodies(initialState.instancedBodies, initialParentMap);
     this.lastInstancedCount = initialState.instancedBodies.length;
+    this.lastLayerSignature = JSON.stringify(initialState.layers);
     this.scene.add(this.minorBodyField.group);
 
     this.selectedInstancedGroup = new THREE.Group();
@@ -228,9 +231,19 @@ export class SpaceEngine {
           state.timeSnapshot.daysSinceJ2000Tdb,
           this.currentScaleMode,
           this.bodyWorldPositions,
-          state.layers.minorBelts,
+          state.layers,
           state.activeClassFilter,
         );
+      }
+
+      const layerSig = JSON.stringify(state.layers);
+      if (layerSig !== this.lastLayerSignature) {
+        this.lastLayerSignature = layerSig;
+        if (this.deferredOverlayScaleSync) {
+          this.deferredOverlayScaleSync = false;
+          this.rebuildScaleDependentGeometry(state.bodies, state.timeSnapshot.daysSinceJ2000Tdb);
+        }
+        this.updateEphemerisAndScene(state.timeSnapshot, this.elapsedSec);
       }
 
       if (state.scaleMode !== this.currentScaleMode) {
@@ -420,8 +433,12 @@ export class SpaceEngine {
       }
     }
 
-    // Add newly registered bodies
+    // Add newly registered bodies (deferring heavy orbit/trail meshes when layers are off)
+    const storeState = useSimulationStore.getState();
+    storeState.layerManager.syncCatalogObjects(bodies);
+
     for (const body of bodies) {
+      const isRendered = storeState.layerManager.isBodyRendered(body);
       if (!this.bodyInstances.has(body.id)) {
         const radius = kmToSceneRadius(
           body.physical.radiusKm,
@@ -430,20 +447,36 @@ export class SpaceEngine {
           body.schematicRadiusScale ?? 1,
         );
         const instance = this.bodyRegistry.createInstance(body, radius);
+        instance.rootGroup.visible = isRendered;
         this.bodyInstances.set(body.id, instance);
         this.bodyWorldPositions.set(body.id, new THREE.Vector3());
         this.scene.add(instance.rootGroup);
+      }
 
-        if (body.orbit) {
-          const parentBody = body.parentId ? byId.get(body.parentId) : undefined;
-          this.createOrbitLineForBody(body, parentBody, daysSinceJ2000Tdb);
-        }
+      if (isRendered) {
+        this.ensureBodyOverlays(body, byId, daysSinceJ2000Tdb);
+      }
+    }
+  }
 
-        if (body.mission && !body.mission.surfaceAnchor) {
-          const parentBody = body.parentId ? byId.get(body.parentId) : undefined;
-          this.upsertSpacecraftTrajectoryLines(body, parentBody, daysSinceJ2000Tdb);
-          this.upsertEventMarkers(body, parentBody);
-        }
+  private ensureBodyOverlays(
+    body: CelestialBodyDescriptor,
+    byId: ReadonlyMap<string, CelestialBodyDescriptor>,
+    daysSinceJ2000Tdb: number,
+  ): void {
+    const layers = useSimulationStore.getState().layers;
+    if (body.orbit && layers.orbits && !this.orbitLines.has(body.id)) {
+      const parentBody = body.parentId ? byId.get(body.parentId) : undefined;
+      this.createOrbitLineForBody(body, parentBody, daysSinceJ2000Tdb);
+    }
+
+    if (body.mission && !body.mission.surfaceAnchor && layers.trails) {
+      const parentBody = body.parentId ? byId.get(body.parentId) : undefined;
+      if (!this.trajectoryHistoryLines.has(body.id) && !this.trajectoryFutureLines.has(body.id)) {
+        this.upsertSpacecraftTrajectoryLines(body, parentBody, daysSinceJ2000Tdb);
+      }
+      if (layers.icons && !this.eventMarkerGroups.has(body.id)) {
+        this.upsertEventMarkers(body, parentBody);
       }
     }
   }
@@ -614,7 +647,11 @@ export class SpaceEngine {
   ): void {
     this.lastOrbitSampleDays = daysSinceJ2000Tdb;
     const byId = new Map(bodies.map((b) => [b.id, b]));
-    const ephemerisEngine = useSimulationStore.getState().ephemerisEngine;
+    const { ephemerisEngine, layers, layerManager } = useSimulationStore.getState();
+
+    if (!layers.orbits || !layers.trails) {
+      this.deferredOverlayScaleSync = true;
+    }
 
     for (const body of bodies) {
       const instance = this.bodyInstances.get(body.id);
@@ -628,8 +665,12 @@ export class SpaceEngine {
         instance.setVisualRadius(nextRadius);
       }
 
+      if (!layerManager.isBodyRendered(body)) {
+        continue;
+      }
+
       const oldLine = this.orbitLines.get(body.id);
-      if (oldLine && body.orbit) {
+      if (layers.orbits && oldLine && body.orbit) {
         const parentBody = body.parentId ? byId.get(body.parentId) : undefined;
         const satContext = buildSatelliteScaleContext(body, parentBody, this.currentScaleMode);
         const pts = generateEphemerisOrbitPathScene(
@@ -644,10 +685,12 @@ export class SpaceEngine {
         oldLine.geometry = new THREE.BufferGeometry().setFromPoints(pts);
       }
 
-      if (body.mission && !body.mission.surfaceAnchor) {
+      if (layers.trails && body.mission && !body.mission.surfaceAnchor) {
         const parentBody = body.parentId ? byId.get(body.parentId) : undefined;
         this.upsertSpacecraftTrajectoryLines(body, parentBody, daysSinceJ2000Tdb);
-        this.upsertEventMarkers(body, parentBody);
+        if (layers.icons) {
+          this.upsertEventMarkers(body, parentBody);
+        }
       }
     }
     this.lastTrajectorySampleDays = daysSinceJ2000Tdb;
@@ -657,31 +700,42 @@ export class SpaceEngine {
     timeSnapshot: AstronomicalTimeSnapshot,
     elapsedSec: number,
   ): Map<string, BodyEphemerisState> {
+    const simStartMs = performance.now();
     const state = useSimulationStore.getState();
+    const { layers, layerManager } = state;
+    const activeBodies = layerManager.filterActiveBodies(state.bodies);
 
-    // Update ephemeris-generated orbit path geometry across nodal/secular intervals
+    // Update ephemeris-generated orbit/trail paths strictly for active layers
     if (Math.abs(timeSnapshot.daysSinceJ2000Tdb - this.lastOrbitSampleDays) > 5.0) {
       this.rebuildScaleDependentGeometry(state.bodies, timeSnapshot.daysSinceJ2000Tdb);
-    } else if (Math.abs(timeSnapshot.daysSinceJ2000Tdb - this.lastTrajectorySampleDays) > 1.0) {
+    } else if (
+      layers.trails &&
+      Math.abs(timeSnapshot.daysSinceJ2000Tdb - this.lastTrajectorySampleDays) > 1.0
+    ) {
       this.lastTrajectorySampleDays = timeSnapshot.daysSinceJ2000Tdb;
       const byBodyId = new Map(state.bodies.map((b) => [b.id, b]));
-      for (const body of state.bodies) {
-        if (body.mission && !body.mission.surfaceAnchor && (body.mission.waypoints || body.id === state.selectedBodyId)) {
+      for (const body of activeBodies) {
+        if (
+          body.mission &&
+          !body.mission.surfaceAnchor &&
+          (body.mission.waypoints || body.id === state.selectedBodyId)
+        ) {
           const parentBody = body.parentId ? byBodyId.get(body.parentId) : undefined;
           this.upsertSpacecraftTrajectoryLines(body, parentBody, timeSnapshot.daysSinceJ2000Tdb);
         }
       }
     }
 
-    const ephemeris = state.ephemerisEngine.computeSystemState(state.bodies, timeSnapshot, {
+    // Suspend orbital ephemeris computations for all disabled layers
+    const ephemeris = state.ephemerisEngine.computeSystemState(activeBodies, timeSnapshot, {
       origin: state.coordinateOrigin,
       frame: state.referenceFrame,
     });
 
-    this.ssbMarkerGroup.visible = state.coordinateOrigin === 'barycentric';
+    this.ssbMarkerGroup.visible = state.coordinateOrigin === 'barycentric' && layers.icons;
     const byId = new Map(state.bodies.map((b) => [b.id, b]));
 
-    // Resolve scene-space world positions parent-first
+    // Resolve scene-space world positions parent-first for active bodies only
     const resolveScenePos = (body: CelestialBodyDescriptor): THREE.Vector3 => {
       const out = this.bodyWorldPositions.get(body.id) ?? new THREE.Vector3();
       const eph = ephemeris.get(body.id);
@@ -729,7 +783,9 @@ export class SpaceEngine {
       );
 
       if (body.parentId) {
-        const parentPos = this.bodyWorldPositions.get(body.parentId);
+        const parentPos =
+          this.bodyWorldPositions.get(body.parentId) ??
+          (body.parentId === 'moon' ? this.bodyWorldPositions.get('earth') : undefined);
         if (parentPos) {
           out.set(parentPos.x + lx, parentPos.y + ly, parentPos.z + lz);
           return out;
@@ -744,12 +800,14 @@ export class SpaceEngine {
       if (resolved.has(body.id)) return;
       if (body.parentId) {
         const parent = byId.get(body.parentId);
-        if (parent) ensureResolved(parent);
+        if (parent && (ephemeris.has(parent.id) || this.bodyWorldPositions.has(parent.id))) {
+          ensureResolved(parent);
+        }
       }
       resolveScenePos(body);
       resolved.add(body.id);
     };
-    for (const body of state.bodies) {
+    for (const body of activeBodies) {
       ensureResolved(body);
     }
 
@@ -764,25 +822,51 @@ export class SpaceEngine {
       timeSnapshot.daysSinceJ2000Tdb,
       this.currentScaleMode,
       this.bodyWorldPositions,
-      state.layers.minorBelts,
+      layers,
       state.activeClassFilter,
     );
 
     // Dynamically highlight and render orbital path if user selected an instanced small body
     this.updateSelectedInstancedOverlay(state, timeSnapshot.daysSinceJ2000Tdb);
 
-    this.eclipticGridGroup.visible = state.layers.eclipticGrid;
+    this.eclipticGridGroup.visible = layers.eclipticGrid;
 
     const sunHelioKm = ephemeris.get('sun')?.heliocentricPositionKm ?? [0, 0, 0];
     this.textureManager.advanceFrame();
     const viewportHeight = Math.max(this.container.clientHeight, 720);
 
+    let orbitLinesActive = 0;
+    let trailsActive = 0;
+
     for (const body of state.bodies) {
       const instance = this.bodyInstances.get(body.id);
-      const worldPos = this.bodyWorldPositions.get(body.id);
-      if (!instance || !worldPos) continue;
+      if (!instance) continue;
 
+      const isRendered = layerManager.isBodyRendered(body);
+      const orbitLine = this.orbitLines.get(body.id);
+      const histLine = this.trajectoryHistoryLines.get(body.id);
+      const futLine = this.trajectoryFutureLines.get(body.id);
+      const evtGroup = this.eventMarkerGroups.get(body.id);
+
+      // Suspend CPU/GPU work completely for bodies belonging to disabled layers
+      if (!isRendered) {
+        instance.rootGroup.visible = false;
+        if (orbitLine) orbitLine.visible = false;
+        if (histLine) histLine.visible = false;
+        if (futLine) futLine.visible = false;
+        if (evtGroup) evtGroup.visible = false;
+        continue;
+      }
+
+      const worldPos = this.bodyWorldPositions.get(body.id);
+      if (!worldPos) {
+        instance.rootGroup.visible = false;
+        continue;
+      }
+
+      instance.rootGroup.visible = true;
       instance.rootGroup.position.copy(worldPos);
+      this.ensureBodyOverlays(body, byId, timeSnapshot.daysSinceJ2000Tdb);
 
       // Evaluate screen-space LOD tier and stream multi-resolution surface textures progressively
       if (instance.setLodState) {
@@ -805,8 +889,8 @@ export class SpaceEngine {
               instance.setLodState?.({
                 lodTier: lodProfile.tier,
                 surfaceTexture: streamedTex,
-                enableClouds: lodProfile.enableClouds && state.layers.atmospheres,
-                enableAtmosphere: lodProfile.enableAtmosphere && state.layers.atmospheres,
+                enableClouds: lodProfile.enableClouds && layers.atmospheres,
+                enableAtmosphere: lodProfile.enableAtmosphere && layers.atmospheres,
               });
             },
           ).texture;
@@ -819,8 +903,8 @@ export class SpaceEngine {
             lodProfile.tier === 3 ? 2 : lodProfile.tier,
           ),
           surfaceTexture: acquiredTex,
-          enableClouds: lodProfile.enableClouds && state.layers.atmospheres,
-          enableAtmosphere: lodProfile.enableAtmosphere && state.layers.atmospheres,
+          enableClouds: lodProfile.enableClouds && layers.atmospheres,
+          enableAtmosphere: lodProfile.enableAtmosphere && layers.atmospheres,
         });
       }
 
@@ -847,27 +931,30 @@ export class SpaceEngine {
           ? Math.sin(illum.subsolarLatitudeDeg * DEG_TO_RAD)
           : 0,
         solarIrradianceWm2: illum?.solarIrradianceWm2 ?? 1361,
-        showAtmospheres: state.layers.atmospheres,
-        showLunarHexGrid: state.layers.lunarHexGrid,
-        showMissionSites: state.layers.missionSites,
+        showAtmospheres: layers.atmospheres,
+        showLunarHexGrid: layers.lunarHexGrid,
+        showMissionSites: layers.missionSites && layers.icons,
       });
 
       // Position & highlight orbit ring around parent body
-      const orbitLine = this.orbitLines.get(body.id);
-      const orbitMat = this.orbitMaterials.get(body.id);
-      if (orbitLine && orbitMat) {
-        orbitLine.visible = state.layers.orbits;
-        if (body.parentId) {
-          const parentPos = this.bodyWorldPositions.get(body.parentId);
-          if (parentPos) orbitLine.position.copy(parentPos);
+      const activeOrbitLine = this.orbitLines.get(body.id);
+      const activeOrbitMat = this.orbitMaterials.get(body.id);
+      if (activeOrbitLine && activeOrbitMat) {
+        activeOrbitLine.visible = layers.orbits;
+        if (layers.orbits) {
+          orbitLinesActive += 1;
+          if (body.parentId) {
+            const parentPos = this.bodyWorldPositions.get(body.parentId);
+            if (parentPos) activeOrbitLine.position.copy(parentPos);
+          }
+          const isHighlighted =
+            body.id === state.selectedBodyId || body.id === state.hoveredBodyId;
+          activeOrbitMat.opacity = isHighlighted
+            ? 0.88
+            : body.parentId && body.parentId !== 'sun'
+              ? 0.34
+              : 0.25;
         }
-        const isHighlighted =
-          body.id === state.selectedBodyId || body.id === state.hoveredBodyId;
-        orbitMat.opacity = isHighlighted
-          ? 0.88
-          : body.parentId && body.parentId !== 'sun'
-            ? 0.34
-            : 0.25;
       }
 
       // Position & style Spacecraft Orbital History and Future Trajectory Projection arcs
@@ -881,34 +968,39 @@ export class SpaceEngine {
           ? this.bodyWorldPositions.get(body.parentId)
           : undefined;
 
-        const histLine = this.trajectoryHistoryLines.get(body.id);
-        if (histLine) {
-          histLine.visible =
-            state.layers.orbits && state.showTrajectoryHistory && showTrajBase;
-          if (parentPos) histLine.position.copy(parentPos);
-          (histLine.material as THREE.LineBasicMaterial).opacity = isHighlighted
-            ? 0.85
-            : 0.34;
+        const curHist = this.trajectoryHistoryLines.get(body.id);
+        if (curHist) {
+          curHist.visible = layers.trails && state.showTrajectoryHistory && showTrajBase;
+          if (curHist.visible) {
+            trailsActive += 1;
+            if (parentPos) curHist.position.copy(parentPos);
+            (curHist.material as THREE.LineBasicMaterial).opacity = isHighlighted ? 0.85 : 0.34;
+          }
         }
 
-        const futLine = this.trajectoryFutureLines.get(body.id);
-        if (futLine) {
-          futLine.visible =
-            state.layers.orbits && state.showTrajectoryFuture && showTrajBase;
-          if (parentPos) futLine.position.copy(parentPos);
-          (futLine.material as THREE.LineDashedMaterial).opacity = isHighlighted
-            ? 0.92
-            : 0.38;
+        const curFut = this.trajectoryFutureLines.get(body.id);
+        if (curFut) {
+          curFut.visible = layers.trails && state.showTrajectoryFuture && showTrajBase;
+          if (curFut.visible) {
+            if (parentPos) curFut.position.copy(parentPos);
+            (curFut.material as THREE.LineDashedMaterial).opacity = isHighlighted ? 0.92 : 0.38;
+          }
         }
 
-        // Position event markers relative to parent body
-        const evtGroup = this.eventMarkerGroups.get(body.id);
-        if (evtGroup) {
-          evtGroup.visible = state.layers.orbits && isHighlighted;
-          if (parentPos) evtGroup.position.copy(parentPos);
+        const curEvt = this.eventMarkerGroups.get(body.id);
+        if (curEvt) {
+          curEvt.visible = layers.icons && (layers.trails || layers.orbits) && isHighlighted;
+          if (curEvt.visible && parentPos) curEvt.position.copy(parentPos);
         }
       }
     }
+
+    const simCpuMs = performance.now() - simStartMs;
+    layerManager.recordFrameTelemetry({
+      simCpuMs,
+      orbitLinesActive,
+      trailsActive,
+    });
 
     return ephemeris;
   }
@@ -1062,7 +1154,12 @@ export class SpaceEngine {
     daysSinceJ2000Tdb: number,
   ): void {
     const selected = state.registry.getById(state.selectedBodyId);
-    if (!selected || selected.renderTier !== 'instanced' || !selected.orbit) {
+    if (
+      !selected ||
+      selected.renderTier !== 'instanced' ||
+      !selected.orbit ||
+      !state.layerManager.isBodyRendered(selected)
+    ) {
       this.selectedInstancedGroup.visible = false;
       return;
     }
@@ -1083,6 +1180,7 @@ export class SpaceEngine {
 
     const canonical = normalizeScaleMode(this.currentScaleMode);
     this.selectedInstancedGroup.visible = true;
+    this.selectedInstancedBeacon.visible = state.layers.icons;
     this.selectedInstancedBeacon.position.copy(pos);
     this.selectedInstancedBeacon.scale.setScalar(
       canonical === 'true_scale' ? 0.18 : canonical === 'educational' ? 0.65 : 1.0,
@@ -1227,6 +1325,7 @@ export class SpaceEngine {
   private buildPickTargets(): PickTarget[] {
     const targets: PickTarget[] = [];
     for (const [bodyId, inst] of this.bodyInstances.entries()) {
+      if (!inst.rootGroup.visible) continue;
       const worldPosition = this.bodyWorldPositions.get(bodyId);
       if (!worldPosition) continue;
       targets.push({ bodyId, hitMesh: inst.hitMesh, worldPosition });
@@ -1367,42 +1466,61 @@ export class SpaceEngine {
 
     this.cameraRig.update(deltaSec, trackedWorldPos, surfaceParams);
 
-    // Render scene
+    const renderStartMs = performance.now();
     this.renderer.render(this.scene, this.camera);
+    const renderCpuMs = performance.now() - renderStartMs;
 
-    // Project 2D HUD labels (reusing scratch array to minimize GC pressure)
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
-    this.projectionInputsTmp.length = 0;
-    for (let i = 0; i < latestState.bodies.length; i++) {
-      const body = latestState.bodies[i];
-      const worldPos = this.bodyWorldPositions.get(body.id) ?? this.zeroVecTmp;
-      const inst = this.bodyInstances.get(body.id);
-      const eph = ephemeris.get(body.id);
-      const distKm =
-        body.parentId && body.parentId !== 'sun'
-          ? (eph?.parentDistanceKm ?? 0)
-          : (eph?.heliocentricDistanceKm ?? 0);
+    // Project 2D HUD labels & icons ONLY for active layers and active bodies
+    const needOverlayProjection = latestState.layers.labels || latestState.layers.icons;
+    if (needOverlayProjection) {
+      const width = this.container.clientWidth;
+      const height = this.container.clientHeight;
+      this.projectionInputsTmp.length = 0;
+      for (let i = 0; i < latestState.bodies.length; i++) {
+        const body = latestState.bodies[i];
+        if (!latestState.layerManager.isBodyRendered(body)) continue;
+        const worldPos = this.bodyWorldPositions.get(body.id) ?? this.zeroVecTmp;
+        const inst = this.bodyInstances.get(body.id);
+        const eph = ephemeris.get(body.id);
+        const distKm =
+          body.parentId && body.parentId !== 'sun'
+            ? (eph?.parentDistanceKm ?? 0)
+            : (eph?.heliocentricDistanceKm ?? 0);
 
-      this.projectionInputsTmp.push({
-        body,
-        worldPosition: worldPos,
-        visualRadius: inst?.visualRadius ?? 1,
-        heliocentricOrParentDistanceKm: distKm,
+        this.projectionInputsTmp.push({
+          body,
+          worldPosition: worldPos,
+          visualRadius: inst?.visualRadius ?? 1,
+          heliocentricOrParentDistanceKm: distKm,
+        });
+      }
+
+      const projected = this.labelProjector.project({
+        inputs: this.projectionInputsTmp,
+        camera: this.camera,
+        cameraTargetId: trackedId,
+        selectedBodyId: latestState.selectedBodyId,
+        hoveredBodyId: latestState.hoveredBodyId,
+        viewportWidth: width,
+        viewportHeight: height,
+        enabled: true,
+      });
+      latestState.setProjectedLabels(projected);
+      latestState.layerManager.recordFrameTelemetry({
+        renderCpuMs,
+        labelsProjected: latestState.layers.labels ? projected.length : 0,
+        iconsRendered: latestState.layers.icons ? projected.length : 0,
+      });
+    } else {
+      if (latestState.projectedLabels.length > 0) {
+        latestState.setProjectedLabels([]);
+      }
+      latestState.layerManager.recordFrameTelemetry({
+        renderCpuMs,
+        labelsProjected: 0,
+        iconsRendered: 0,
       });
     }
-
-    const projected = this.labelProjector.project({
-      inputs: this.projectionInputsTmp,
-      camera: this.camera,
-      cameraTargetId: trackedId,
-      selectedBodyId: latestState.selectedBodyId,
-      hoveredBodyId: latestState.hoveredBodyId,
-      viewportWidth: width,
-      viewportHeight: height,
-      enabled: latestState.layers.labels,
-    });
-    latestState.setProjectedLabels(projected);
 
     // Throttle telemetry state updates (~6 Hz) to keep React HUD lightweight
     this.fpsAccumulator += deltaSec;
@@ -1418,13 +1536,17 @@ export class SpaceEngine {
 
       const camDistScene = this.cameraRig.getDistanceToTarget();
       const approxCamKm = sceneDistanceToApproxKm(camDistScene, latestState.scaleMode);
+      const activeHeroCount = latestState.layerManager.filterActiveBodies(
+        latestState.bodies,
+      ).length;
 
       latestState.setTelemetry({
         cameraDistanceKm: Math.min(approxCamKm, 250 * AU_IN_KM),
         cameraTargetId: trackedId,
         fps: this.currentFps,
-        visibleBodyCount: latestState.bodies.length,
+        visibleBodyCount: activeHeroCount + this.minorBodyField.visibleCount,
       });
+      latestState.refreshLayerPerformance();
 
       const trackedRadius =
         this.bodyInstances.get(trackedId)?.visualRadius ?? 0.45;
