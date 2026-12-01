@@ -1,0 +1,23 @@
+name: Feature / Catalog Enhancement
+description: Propose a new scientific dataset, spacecraft mission, shader, or visualization capability
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Capability Summary
+      description: Describe the celestial catalog, ephemeris feature, or rendering enhancement.
+    validations:
+      required: true
+  - type: textarea
+    id: scientific_basis
+    attributes:
+      label: Authoritative Dataset / Scientific Reference
+      placeholder: JPL Horizons NAIF ID, SPICE Kernel, MPC designation, or IAU WGCCRE paper
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      placeholder:
+        - Expected accuracy / validation tolerance
+        - HUD / Inspector metadata fields

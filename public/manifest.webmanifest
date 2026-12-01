@@ -1,0 +1,17 @@
+{
+  "name": "AETHER // Eyes on the Solar System",
+  "short_name": "AETHER",
+  "description": "Browser-based scientific Solar System visualization platform with SPICE/Horizons ephemerides, WebGL2 shaders, spacecraft mission timelines, and scientific validation.",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#02040a",
+  "theme_color": "#02050b",
+  "icons": [
+    {
+      "src": "./aether-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

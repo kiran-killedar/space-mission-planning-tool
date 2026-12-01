@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report an orbital calculation, rendering, time engine, or HUD issue in AETHER
+labels: ["bug", "triage"]
+body:
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Affected Subsystem
+      options:
+        - Orbital Ephemeris / SPICE Frames
+        - Planetary / Moon System
+        - Spacecraft & Mission Control
+        - 3D WebGL Shaders / LOD / Textures
+        - Time Engine / UTC / TDB
+        - Search / Object Discovery / Data Updates
+        - Scientific Validation Dashboard
+        - HUD / Mobile / Accessibility
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: Clear summary of what happened vs. expected scientific or visual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce (Including Epoch / Body ID)
+      placeholder: |
+        1. Set UTC Epoch to 2026-12-01T00:00:00Z
+        2. Switch to Educational Mode
+        3. Select Body / Spacecraft ...
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Browser, OS & GPU Renderer
+      placeholder: Chrome 131 / Windows 11 / WebGL2
